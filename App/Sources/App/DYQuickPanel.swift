@@ -76,6 +76,8 @@ final class DYQuickPanelModel: ObservableObject {
     @Published var info: DYVideoInfo?
     /// 不感兴趣动作（控制器接线：跳过当前视频）
     var onDislike: (() -> Void)?
+    /// v235 暂停/播放状态（快捷面板入口）
+    @Published var isPlaying = false
     /// 轻提示（主页/合集等占位动作的可见反馈；2.5s 自动消失）
     @Published var toast: String?
     private var toastTimer: Timer?
@@ -91,6 +93,7 @@ final class DYQuickPanelModel: ObservableObject {
     /// OK 呼出/关闭切换（控制器 pressesBegan 调用；面板打开时焦点在面板内，OK=选中项目不回控制器）
     func toggle() {
         isOpen.toggle()
+        if isOpen { refreshPlayState() }
         DYLog.shared.event("QUICK panel \(isOpen ? "open" : "close") (ok)")
     }
 
@@ -98,7 +101,32 @@ final class DYQuickPanelModel: ObservableObject {
         self.info = info
         self.awemeId = awemeId
         isOpen = true
+        refreshPlayState()
         DYLog.shared.event("QUICK panel open (ok) mix=\(info?.isMix == true ? 1 : 0)")
+    }
+
+    /// v235：同步当前居中 player 的播放状态（面板打开时刷新一次）
+    func refreshPlayState() {
+        let p = PlayerManager.shared.player(at: PlaybackEngine.shared.index)
+        isPlaying = p?.timeControlStatus == .playing
+    }
+
+    /// v235：面板内暂停/继续（不关闭面板，方便遥控连续操作）
+    func togglePlayPause() {
+        guard let p = PlayerManager.shared.player(at: PlaybackEngine.shared.index) else {
+            showToast("当前没有可播放的视频")
+            return
+        }
+        if p.timeControlStatus == .playing {
+            p.pause()
+            isPlaying = false
+            showToast("已暂停")
+        } else {
+            p.play()
+            isPlaying = true
+            showToast("继续播放")
+        }
+        DYLog.shared.event("QUICK play/pause -> \(isPlaying ? "play" : "pause")")
     }
 
     func close() {
@@ -180,7 +208,7 @@ struct DYQuickPanelView: View {
     @FocusState private var focusedRow: QuickRow?
 
     enum QuickRow: Hashable {
-        case back, home, comment, mix, dislike
+        case back, playpause, home, comment, mix, dislike
     }
 
     var body: some View {
@@ -192,7 +220,7 @@ struct DYQuickPanelView: View {
         // v149 关键：撑满全宽再水平居中——RootView 的 ZStack 是 alignment: .leading，
         // VStack 只包内容宽时会被钉在屏幕左侧（v145-v148「位置不对」的真凶）
         .frame(maxWidth: .infinity)
-        .onAppear { focusedRow = .home }
+        .onAppear { focusedRow = .playpause }
         .onExitCommand { model.close() }   // 面板内 Menu=关闭回播放（不退出应用）
         .transition(.opacity.combined(with: .scale(scale: 0.95, anchor: .bottom)))
     }
@@ -203,6 +231,10 @@ struct DYQuickPanelView: View {
             if PlaybackEngine.shared.worksSegment != nil {
                 quickCard(row: .back, icon: "arrow.uturn.left.circle.fill", title: "回到推荐")
             }
+            // v235：暂停/播放（OK 键被快捷面板占用后补回暂停能力）
+            quickCard(row: .playpause,
+                      icon: model.isPlaying ? "pause.circle.fill" : "play.circle.fill",
+                      title: model.isPlaying ? "暂停" : "播放")
             quickCard(row: .home, icon: "avatar", title: "主页")
             quickCard(row: .comment, icon: "bubble.left.and.bubble.right.fill", title: "评论")
             if model.info?.isMix == true {
@@ -248,6 +280,7 @@ struct DYQuickPanelView: View {
         return Button {
             switch row {
             case .back: model.selectBack()
+            case .playpause: model.togglePlayPause()
             case .home: model.selectHome()
             case .comment: model.selectComment()
             case .mix: model.selectMix()
@@ -314,6 +347,11 @@ struct DYCommentScreen: View {
     @State private var comments: [DYCommentItem] = []
     @State private var loaded = false
     @State private var loading = false
+    // v235：触底加载更多（cursor 分页）
+    @State private var cursor: Int = 0
+    @State private var hasMore = true
+    @State private var loadingMore = false
+    @State private var seenIds: Set<String> = []
 
     var body: some View {
         ZStack {
@@ -332,8 +370,11 @@ struct DYCommentScreen: View {
             loaded = true
             loading = true
             focusedItem = "close"
-            DYCommentClient.shared.comments(for: model.awemeId, pages: 3) { items in
+            DYCommentClient.shared.comments(for: model.awemeId, pages: 3) { items, next, more in
                 comments = items
+                cursor = next
+                hasMore = more
+                seenIds = Set(items.map(\.cid))
                 loading = false
                 if focusedItem == nil || focusedItem == "close" {
                     focusedItem = items.first?.cid ?? "close"
@@ -384,13 +425,44 @@ struct DYCommentScreen: View {
                     .padding(.top, 40)
             } else {
                 ScrollView {
-                    VStack(spacing: 10) {
+                    // v235：LazyVStack 让最后一行 onAppear 只在滚到底时触发（VStack 会一次性全部出现）。
+                    LazyVStack(spacing: 10) {
                         ForEach(comments, id: \.cid) { c in
                             Button { } label: {
                                 commentRow(c)
                             }
                             .buttonStyle(PanelRowButtonStyle())
                             .focused($focusedItem, equals: c.cid)
+                            .onAppear {
+                                if c.cid == comments.last?.cid { loadMore() }
+                            }
+                        }
+                        if hasMore {
+                            Button {
+                                loadMore()
+                            } label: {
+                                HStack {
+                                    Image(systemName: "arrow.down.circle")
+                                    Text(loadingMore ? "加载中..." : "加载更多评论")
+                                }
+                                .font(.system(size: 24, weight: .semibold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 12)
+                                .background {
+                                    if focusedItem == "more" {
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .strokeBorder(Color.white, lineWidth: 4)
+                                    }
+                                }
+                            }
+                            .buttonStyle(PanelRowButtonStyle())
+                            .focused($focusedItem, equals: "more")
+                        } else if comments.count > 20 {
+                            Text("已加载全部评论")
+                                .font(.system(size: 20))
+                                .foregroundColor(.white.opacity(0.45))
+                                .padding(.vertical, 8)
                         }
                     }
                 }
@@ -399,6 +471,22 @@ struct DYCommentScreen: View {
         }
         .padding(28)
         .background(panelBackground)
+    }
+
+    /// v235：触底/按 OK 加载下一页。seenIds 去重，游标由服务端 cursor 驱动。
+    private func loadMore() {
+        guard hasMore, !loadingMore, !comments.isEmpty else { return }
+        loadingMore = true
+        DYCommentClient.shared.moreComments(for: model.awemeId, cursor: cursor, seen: seenIds) { fresh, next, more in
+            comments.append(contentsOf: fresh)
+            seenIds.formUnion(fresh.map(\.cid))
+            cursor = next
+            hasMore = more && !fresh.isEmpty
+            loadingMore = false
+            if focusedItem == nil || focusedItem == "more" {
+                focusedItem = fresh.first?.cid ?? (hasMore ? "more" : "close")
+            }
+        }
     }
 
     private func commentRow(_ c: DYCommentItem) -> some View {

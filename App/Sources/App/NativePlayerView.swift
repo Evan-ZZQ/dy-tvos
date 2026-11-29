@@ -227,11 +227,14 @@ final class PlayerCell: UICollectionViewCell {
     }
 }
 
-/// 全局唯一 Player 管理器：最多维护 3 个 AVPlayer（current-1 / current / current+1）。
-/// 按需分配 + 按距离驱逐：超出 [idx-1, idx+1] 的 player 立刻 pause + replaceCurrentItem(nil)，
+/// 全局唯一 Player 管理器：v235 起最多维护 7 个 AVPlayer（current±3，解码器上限内）。
+/// 按需分配 + 按距离驱逐：超出 [idx-3, idx+3] 的 player 立刻 pause + replaceCurrentItem(nil)，
 /// 强制系统瞬间回收解码器——根治"解码器耗尽→黑屏"。Cell 不创建 player，只绑定。
+/// v235 组合 A+B+D：A 驱逐半径对称 ±3；D 装载顺序前向优先 [+1,+2,+3,-1,-2,-3]。
 final class PlayerManager {
     static let shared = PlayerManager()
+    /// v235：对称驱逐半径（±3）
+    private let windowRadius = 3
     /// 上限池：index -> AVPlayer
     private var players: [Int: AVPlayer] = [:]
     /// 冷启动待补装载的邻居 index（首个 prepare 只装居中条，居中 ready 后补齐）
@@ -250,11 +253,14 @@ final class PlayerManager {
 
     private init() {}
 
-    /// 滑动到 idx：确保 [idx-2, idx+2] 有 player，驱逐范围外的（pause + 置空 item 回收解码器）。
-    /// 窗口放宽到 ±2：来回微抖时有缓冲余量，不会一抖就 evict 刚 ready 的（±1 会抖动→黑屏）。
+    /// 滑动到 idx：v235 确保 [idx-3, idx+3] 有 player，驱逐范围外的（pause + 置空 item 回收解码器）。
+    /// 对称 ±3 给来回微抖留缓冲；装载顺序前向优先（D），把带宽留给即将刷到的视频。
     /// 只从 scrollTo(最终目标 index) 调用；updatePlaybackStates/willDisplay 只查池不触驱逐（杜绝双 center 打架抖动）。
     func prepare(center idx: Int) {
-        let desired = [idx - 2, idx - 1, idx, idx + 1, idx + 2].filter { $0 >= 0 && PlaybackEngine.shared.urls.indices.contains($0) }
+        let r = windowRadius
+        let desired = ((idx - r)...(idx + r)).filter { $0 >= 0 && PlaybackEngine.shared.urls.indices.contains($0) }
+        // D：前向优先装载顺序 [+1,+2,+3,-1,-2,-3]（纯顺序，不改变 desired 的驱逐语义）
+        let prefetchOrder = (1...r).map { idx + $0 } + (1...r).map { idx - $0 }
         // 1) 驱逐范围外的 player：pause + replaceCurrentItem(nil) 强制回收解码器
         for (i, p) in players where !desired.contains(i) {
             p.pause()
@@ -265,29 +271,34 @@ final class PlayerManager {
             DYLog.shared.log("MGR evict idx=\(i)")
         }
         // 2) 冷启动收敛（v130）：池全空=会话首个 prepare → 只装载居中条且直接走重定向直链。
-        // v129 实锤：启动 idx=0 静态直链（age=0）4s 不 ready + idx=1 并发 TLS error，repair 换
-        // redirect 后 4s ready——redirect 优先省掉一次 4s 空等+重建来回；邻居推迟装载，
-        // 避免启动瞬间 3 个并发 TLS 握手互相拖垮。居中 ready 后由 drainPendingNeighbors 补齐。
+        // v235：邻居补装载按 prefetchOrder（离中心由近及远、前向优先），避免启动瞬间并发 TLS 握手互相拖垮。
         if players.isEmpty {
             if PlaybackEngine.shared.urls.indices.contains(idx) {
                 acquire(index: idx, forceRedirect: true)
             }
-            pendingNeighbors = Set(desired.filter { $0 != idx })
-            DYLog.shared.log("MGR cold-start defer neighbors=\(pendingNeighbors.sorted())")
+            let neighbors = prefetchOrder.filter { desired.contains($0) }
+            pendingNeighbors = Set(neighbors)
+            DYLog.shared.log("MGR cold-start defer neighbors=\(neighbors)")
             DYLog.shared.count("cold_start")
             return
         }
-        // 3) 正常路径：确保范围内的都存在（复用已有，缺失才建）
+        // 3) 正常路径：确保范围内的都存在（复用已有，缺失才建，前向优先）
         if !pendingNeighbors.isEmpty { pendingNeighbors.removeAll() }
-        for i in desired where players[i] == nil {
+        for i in prefetchOrder where desired.contains(i) && players[i] == nil {
             acquire(index: i)
         }
     }
 
     /// 冷启动收敛第二步：居中条 ready 后补装载邻居（此时网络已暖，静态直链快启动）。
+    /// v235：按距离中心由近及远、前向优先的顺序补（pendingNeighbors 是 Set，此处显式排序）。
     private func drainPendingNeighbors() {
         guard !pendingNeighbors.isEmpty else { return }
-        let pend = pendingNeighbors.sorted()
+        let center = PlaybackEngine.shared.index
+        let pend = pendingNeighbors.sorted { a, b in
+            let da = abs(a - center), db = abs(b - center)
+            if da != db { return da < db }
+            return a > b   // 同距离时前向（index 大）优先
+        }
         pendingNeighbors.removeAll()
         for i in pend {
             if players[i] == nil, PlaybackEngine.shared.urls.indices.contains(i) {
@@ -558,7 +569,7 @@ final class DYProgressBar: UIView {
 
 /// 原生播放器：UICollectionView 垂直分页 + PlayerManager 上限 3 池。
 /// 真实图层滑动（铁律）：滑动=前后 Cell 连同真实视频画面一起位移（UIScrollView 原生物理）。
-/// 解码器上限 3（current±1）+ 超范围驱逐回收 → 根治解码器耗尽黑屏；未就绪显示封面兜底 → 无黑屏。
+/// v235：解码器上限 7（current±3）+ 超范围驱逐回收 → 预取更前瞻且不耗尽解码器；未就绪显示封面兜底 → 无黑屏。
 final class DYPlayerViewController: UIViewController {
     private var cancellables = Set<AnyCancellable>()
     private var collectionView: UICollectionView!
@@ -824,7 +835,7 @@ final class DYPlayerViewController: UIViewController {
         if engine.count > 0, clampedIndex >= engine.count - 7 {
             engine.triggerNeedMore()
         }
-        // 核心：让 PlayerManager 只保留 [idx-1, idx+1] 三个 player，超范围驱逐回收解码器
+        // 核心：让 PlayerManager 保留 [idx-3, idx+3]（v235 对称窗口），超范围驱逐回收解码器
         PlayerManager.shared.prepare(center: clampedIndex)
         DYLog.shared.log("FEEDCOLL scrollTo idx=\(clampedIndex) y=\(targetY) items=\(count)")
         DYLog.shared.count("scroll")
@@ -911,7 +922,7 @@ final class DYPlayerViewController: UIViewController {
 
     /// 修复后缓冲宽限期（秒）：新 player 需要重新装载，期间只观察不动作
     private let watchGraceSeconds: TimeInterval = 6
-    private let watchIdleTicks = 2     // status 非 ready 连续 2s → idle（v130 由 4s 下调：repair 实测 1-2s 恢复，静态直链打不开少等 2s）
+    private let watchIdleTicks = 4     // v235：status 非 ready 连续 4s → idle（B：2s→4s，给 CDN/TLS 更宽容限，减少误杀与重链；v130 曾由 4s 下调到 2s）
     private let watchStallTicks = 3    // ready+非暂停但时间停滞连续 3s → stall（有轨但解不出）
     private let watchBlackTicks = 2    // ready+时间在走但无首帧连续 2s → black（黑屏有声，v123 停滞看门狗的盲区）
     private var idleTicks = 0

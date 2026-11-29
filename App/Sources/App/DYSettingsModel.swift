@@ -100,11 +100,17 @@ final class DYSettingsModel: ObservableObject {
         DYLoginSession.shared.open()
     }
 
-    /// v234 已登录时点登录行 = 退出登录
+    /// v234 已登录时点登录行 = 退出登录；v235 提示过期时 = 清旧态并重新扫码
     func toggleLogin() {
         noteInteraction()
-        if DYLoginSession.shared.isLoggedIn {
-            DYLoginSession.shared.logout()
+        let login = DYLoginSession.shared
+        if login.needsRelogin {
+            DYLog.shared.event("SETTINGS relogin (suspected expired)")
+            isOpen = false
+            stopAutoHide()
+            login.relogin()
+        } else if login.isLoggedIn {
+            login.logout()
         } else {
             openLogin()
         }
@@ -235,8 +241,8 @@ struct SettingsPanelView: View {
             model.toggleLogin()
         } label: {
             rowContent(title: "登录",
-                       subtitle: login.isLoggedIn ? "已登录（按 OK 退出）" : "扫码登录（手机抖音扫一扫）",
-                       badge: login.isLoggedIn ? "已登录" : nil,
+                       subtitle: login.statusSubtitle,
+                       badge: login.statusBadge,
                        focused: focusedRow == .login)
         }
         .buttonStyle(PanelRowButtonStyle())
