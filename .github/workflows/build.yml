@@ -8,6 +8,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: write
+
 # macOS 托管 runner 免费但不限量；GitHub Free 并发上限 5，避免同时触发多个 macOS workflow。
 concurrency:
   group: build-tvos
@@ -84,3 +87,21 @@ jobs:
           path: DYTV-tvos-unsigned.ipa
           retention-days: 7
           if-no-files-found: error
+
+      # 额外把未签名 IPA 发到 ipa 分支，便于本机通过 raw.githubusercontent.com 直接取件
+      # （本机到 github.com:443 不通，但 raw 域名可访问；artifact 7 天过期后也能重装）
+      - name: Publish IPA to ipa branch
+        if: success()
+        run: |
+          set -euo pipefail
+          cp DYTV-tvos-unsigned.ipa /tmp/DYTV-unsigned.ipa
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git branch -D ipa 2>/dev/null || true
+          git checkout --orphan ipa
+          git rm -rf --cached . >/dev/null 2>&1 || true
+          find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
+          cp /tmp/DYTV-unsigned.ipa DYTV.ipa
+          git add -f DYTV.ipa
+          git commit -m "chore: publish unsigned IPA for ${{ github.sha }}"
+          git push --force origin ipa
