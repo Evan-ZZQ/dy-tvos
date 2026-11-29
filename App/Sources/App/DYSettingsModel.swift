@@ -91,7 +91,26 @@ final class DYSettingsModel: ObservableObject {
         }
     }
 
-    /// 占位项（直播/登录）：只记日志，后续版本实施。
+    /// v234 扫码登录：关面板 → 打开登录页（WebView 仅用于登录）
+    func openLogin() {
+        noteInteraction()
+        DYLog.shared.event("SETTINGS open login")
+        isOpen = false
+        stopAutoHide()
+        DYLoginSession.shared.open()
+    }
+
+    /// v234 已登录时点登录行 = 退出登录
+    func toggleLogin() {
+        noteInteraction()
+        if DYLoginSession.shared.isLoggedIn {
+            DYLoginSession.shared.logout()
+        } else {
+            openLogin()
+        }
+    }
+
+    /// 占位项（保留给其它待实施项）
     func placeholderTapped(_ name: String) {
         noteInteraction()
         DYLog.shared.event("SETTINGS placeholder \(name) (待实施)")
@@ -103,6 +122,7 @@ final class DYSettingsModel: ObservableObject {
 /// v136 焦点样式：去灰底 → 焦点行白色描边 + 放大动画；3s 无操作自动隐藏。
 struct SettingsPanelView: View {
     @ObservedObject var model = DYSettingsModel.shared
+    @ObservedObject private var login = DYLoginSession.shared
     @FocusState private var focusedRow: PanelRow?
 
     enum PanelRow: Hashable {
@@ -148,7 +168,7 @@ struct SettingsPanelView: View {
             sourceRow(title: "TikTok", subtitle: "国际版视频源", target: .tiktok, row: .tiktok)   // v223：抖音精选后
             danmakuRow
             liveRow
-            placeholderRow(title: "登录", subtitle: "即将上线", row: .login)
+            loginRow
 
             Spacer(minLength: 0)
         }
@@ -207,6 +227,20 @@ struct SettingsPanelView: View {
         }
         .buttonStyle(PanelRowButtonStyle())
         .focused($focusedRow, equals: .live)
+    }
+
+    /// v234 登录行：未登录=扫码登录；已登录=点此退出
+    private var loginRow: some View {
+        Button {
+            model.toggleLogin()
+        } label: {
+            rowContent(title: "登录",
+                       subtitle: login.isLoggedIn ? "已登录（按 OK 退出）" : "扫码登录（手机抖音扫一扫）",
+                       badge: login.isLoggedIn ? "已登录" : nil,
+                       focused: focusedRow == .login)
+        }
+        .buttonStyle(PanelRowButtonStyle())
+        .focused($focusedRow, equals: .login)
     }
 
     private func placeholderRow(title: String, subtitle: String, row: PanelRow) -> some View {

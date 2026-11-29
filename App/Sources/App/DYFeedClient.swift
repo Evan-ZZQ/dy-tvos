@@ -289,8 +289,16 @@ final class DYFeedClient {
         req.setValue("*/*", forHTTPHeaderField: "Accept")
         req.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
         req.setValue("https://www.douyin.com/", forHTTPHeaderField: "Referer")
+        var cookieParts: [String] = []
         let ttwid = DYDanmakuClient.shared.ttwidValue
-        if !ttwid.isEmpty { req.setValue("ttwid=\(ttwid)", forHTTPHeaderField: "Cookie") }
+        if !ttwid.isEmpty { cookieParts.append("ttwid=\(ttwid)") }
+        // v234：登录态 cookie 一起带（扫码登录后解锁关注流/收藏/高清）
+        if let login = DYLoginSession.shared.savedCookieHeader, !login.isEmpty {
+            cookieParts.append(login)
+        }
+        if !cookieParts.isEmpty {
+            req.setValue(cookieParts.joined(separator: "; "), forHTTPHeaderField: "Cookie")
+        }
 
         webRefreshIndex += 1
         isFirstPage = false

@@ -12,6 +12,7 @@ struct RootView: View {
     @ObservedObject private var engine = PlaybackEngine.shared
     @ObservedObject private var settings = DYSettingsModel.shared
     @ObservedObject private var quick = DYQuickPanelModel.shared
+    @ObservedObject private var login = DYLoginSession.shared
 
     var body: some View {
         ZStack(alignment: .leading) {
@@ -61,6 +62,13 @@ struct RootView: View {
                     .zIndex(13)
             }
 
+            // v234 扫码登录页（WebView 仅用于登录，覆盖在所有原生屏之上）
+            if login.isPresented {
+                DYLoginView()
+                    .ignoresSafeArea()
+                    .zIndex(24)
+            }
+
             // 轻提示（v150：主页/合集等占位动作反馈，2.5s 自动消失）
             if let toast = quick.toast {
                 Text(toast)
@@ -90,6 +98,7 @@ struct RootView: View {
         .onAppear {
             guard !started else { return }
             started = true
+            login.restore()
             DanmakuOverlay.globalEnabled = settings.danmakuOn
             DYLog.shared.log("ROOT auto-start \(DYBuild.version)")
             // v225 加载屏超时兜底：首帧 15s 没来也放行（v223 真机实锤卡死——TikTok 源被持久化后

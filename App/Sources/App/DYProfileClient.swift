@@ -219,6 +219,16 @@ final class DYProfileClient {
         }
     }
 
+    /// 退出登录：清掉登录态 cookie（匿名信任 cookie 保留，不影响无登录资料链）
+    func clearLoginCookies() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            for key in ["sessionid", "sessionid_ss", "sid_tt", "uid_tt", "odin_tt", "webid", "user_unique_id"] {
+                self.jar.removeValue(forKey: key)
+            }
+        }
+    }
+
     // MARK: - 首页引导（照抄 myDV u11.z()：首页 GET 5 跳手动跟随重定向吸 Set-Cookie + y() 解析 HTML）
 
     /// myDV z() 原样：GET www.douyin.com/?recommend=1，每跳吸收 Set-Cookie；3xx→带罐跳 Location（≤5 跳）；
